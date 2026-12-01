@@ -5,10 +5,11 @@ import { COMPUTER } from "../lib/platform";
 import claudeFace from "../../src-tauri/assets/claude-code.svg";
 import { core, errorMessage, isTauri, listen } from "../lib/ipc";
 import { isAcpCodexHere } from "../lib/limits";
-import type { AgentSetupLine, ClaudeCodeProbe, CodexProbe, HermesProbe, RegistryAgent, SetupAgent } from "../lib/types";
+import type { AgentSetupLine, ClaudeCodeProbe, CodexProbe, HermesConfig, HermesProbe, RegistryAgent, SetupAgent } from "../lib/types";
 import { useApp } from "../stores/app";
 import { openExternal } from "../ui/openExternal";
 import { Button, Field, inputBase, inputClass, Spinner } from "../ui/kit";
+import { HermesSignInFields } from "./GatewayFix";
 
 const sectionTitle = "mb-2 block text-[11px] font-semibold uppercase tracking-wide text-[var(--color-ink-3)]";
 
@@ -47,11 +48,11 @@ export function HermesTab({ onAdded }: { onAdded: (id: string) => void }) {
     search();
   }, [search]);
 
-  const add = async (m: "local" | "api", u: string | null, key?: string, prof?: string) => {
+  const add = async (hermes: HermesConfig, secret?: { kind: "token" | "password"; value: string }) => {
     setBusy(true);
     setError(null);
     try {
-      const entry = await core.bots.addHermes({ mode: m, url: u, profile: prof || null }, undefined, key || undefined);
+      const entry = await core.bots.addHermes(hermes, undefined, secret);
       onAdded(entry.id);
     } catch (e) {
       setError(errorMessage(e));
@@ -101,12 +102,23 @@ export function HermesTab({ onAdded }: { onAdded: (id: string) => void }) {
                   size="sm"
                   variant="primary"
                   disabled={busy}
-                  onClick={() => (h.mode === "api" ? setKeyFor(keyFor === h.url ? null : h.url) : add("local", h.url))}
+                  onClick={() =>
+                    h.mode === "api" || h.authRequired ? setKeyFor(keyFor === h.url ? null : h.url) : add({ mode: "local", url: h.url })
+                  }
                 >
                   Add
                 </Button>
               </div>
-              {keyFor === h.url && (
+              {keyFor === h.url && h.mode === "local" && (
+                <div className="mt-2 pl-11">
+                  <HermesSignInFields
+                    busy={busy}
+                    onSignIn={(username, password) => add({ mode: "local", url: h.url, username }, { kind: "password", value: password })}
+                  />
+                  <p className="mt-1 text-[11.5px] text-[var(--color-ink-3)]">It asks for the username and password of its dashboard login.</p>
+                </div>
+              )}
+              {keyFor === h.url && h.mode === "api" && (
                 <div className="mt-2 flex gap-2 pl-11">
                   <input
                     type="password"
@@ -115,7 +127,7 @@ export function HermesTab({ onAdded }: { onAdded: (id: string) => void }) {
                     onChange={(e) => setApiKey(e.target.value)}
                     placeholder="API_SERVER_KEY from that machine's ~/.hermes/.env"
                   />
-                  <Button variant="primary" disabled={busy || !apiKey.trim()} onClick={() => add("api", h.url, apiKey.trim())}>
+                  <Button variant="primary" disabled={busy || !apiKey.trim()} onClick={() => add({ mode: "api", url: h.url }, { kind: "token", value: apiKey.trim() })}>
                     Connect
                   </Button>
                 </div>
@@ -150,7 +162,9 @@ export function HermesTab({ onAdded }: { onAdded: (id: string) => void }) {
           <Button
             variant="primary"
             disabled={busy || (mode === "api" && (!url.trim() || !apiKey.trim()))}
-            onClick={() => add(mode, url.trim() || null, mode === "api" ? apiKey.trim() : undefined, profile.trim())}
+            onClick={() =>
+              add({ mode, url: url.trim() || null, profile: profile.trim() || null }, mode === "api" ? { kind: "token", value: apiKey.trim() } : undefined)
+            }
           >
             {busy && <Spinner size={11} />} Add Hermes
           </Button>

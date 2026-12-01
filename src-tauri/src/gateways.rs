@@ -130,6 +130,10 @@ pub struct HermesConfig {
     /// Only show this profile (None = all profiles).
     #[serde(default)]
     pub profile: Option<String>,
+    /// local: the username for a backend behind Hermes' sign-in (its password is the
+    /// stored `Password` credential).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -576,6 +580,7 @@ mod tests {
             mode: HermesMode::Api,
             url: Some(url.into()),
             profile: Some(profile.into()).filter(|p: &String| !p.is_empty()),
+            username: None,
         };
         let server = "http://10.2.0.22:8642";
         assert!(!same_hermes_target(&api(server, ""), &api(server, "infra")));
@@ -586,7 +591,7 @@ mod tests {
         assert!(same_hermes_target(&api(server, "infra"), &api("http://10.2.0.22:8642/p/infra", "")));
         assert!(same_hermes_target(&api(server, "infra"), &api("http://10.2.0.22:8642/p/infra/", "infra")));
         assert!(!same_hermes_target(&api(server, "infra"), &api("http://10.2.0.23:8642", "infra")));
-        let local = |profile: Option<&str>| HermesConfig { mode: HermesMode::Local, url: None, profile: profile.map(str::to_string) };
+        let local = |profile: Option<&str>| HermesConfig { mode: HermesMode::Local, profile: profile.map(str::to_string), ..Default::default() };
         assert!(same_hermes_target(&local(None), &local(None)));
         assert!(!same_hermes_target(&local(None), &local(Some("infra"))));
     }

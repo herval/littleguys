@@ -413,6 +413,32 @@ impl Hub {
         Ok(())
     }
 
+    /// Sign in to a Hermes on this machine that asks for a username and password: keep both
+    /// (the password with the other credentials) and reconnect with them.
+    pub fn hermes_sign_in(&self, id: &str, username: &str, password: &str) -> Result<(), String> {
+        let username = username.trim();
+        if username.is_empty() || password.is_empty() {
+            return Err("Enter Hermes' username and password.".into());
+        }
+        let entry = {
+            let mut saved = self.entries.lock().unwrap();
+            let mut entries = saved.clone();
+            let entry = entries.iter_mut().find(|e| e.id == id && e.kind == RuntimeKind::Hermes).ok_or("unknown Hermes connection")?;
+            entry.hermes.get_or_insert_with(HermesConfig::default).username = Some(username.to_string());
+            let entry = entry.clone();
+            self.store.set_credential(id, Some(&Credential::Password(password.to_string()))).map_err(|e| e.to_string())?;
+            self.store.save(&entries).map_err(|e| e.to_string())?;
+            *saved = entries;
+            entry
+        };
+        if let Some(client) = self.client(id) {
+            client.stop();
+            self.activity.detach(id);
+            self.spawn(&entry);
+        }
+        Ok(())
+    }
+
     /// Change a Codex connection's settings. It takes them as it runs, so sessions and
     /// routines carry on.
     pub fn configure_codex(&self, id: &str, codex: CodexConfig) -> Result<(), String> {

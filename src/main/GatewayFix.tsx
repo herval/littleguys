@@ -112,13 +112,84 @@ export function ClaudePluginFix({ status }: { status: ConnStatus }) {
   );
 }
 
-export function CredentialFix({ status }: { status: ConnStatus }) {
+/** Username and password for a Hermes that asks you to sign in (its dashboard's login). */
+export function HermesSignInFields({ busy = false, onSignIn }: { busy?: boolean; onSignIn: (username: string, password: string) => void }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const ready = !busy && username.trim() !== "" && password !== "";
+  return (
+    <form
+      className="flex gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (ready) onSignIn(username.trim(), password);
+      }}
+    >
+      <input
+        className={inputClass}
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        autoComplete="username"
+        value={username}
+        onChange={(e) => setUsername(e.target.value)}
+        placeholder="Username"
+      />
+      <input
+        type="password"
+        className={inputClass}
+        autoComplete="current-password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+        placeholder="Password"
+      />
+      <Button type="submit" variant="primary" disabled={!ready}>
+        {busy && <Spinner size={11} />} Sign in
+      </Button>
+    </form>
+  );
+}
+
+function HermesSignIn({ status, said }: { status: ConnStatus; said: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const signIn = async (username: string, password: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await core.bots.hermesSignIn(status.gatewayId, username, password);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div>
+      <span className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-[var(--color-ink-3)]">
+        Sign in to {status.gatewayName || "Hermes"}
+      </span>
+      <HermesSignInFields busy={busy} onSignIn={signIn} />
+      <p className="mt-1 text-[11.5px] text-[var(--color-ink-3)]">
+        The username and password of its dashboard login (<span className="font-mono">dashboard.basic_auth</span> in Hermes' config.yaml). Kept
+        on this {COMPUTER} only.
+      </p>
+      {error && <p className="mt-2 text-[11.5px] text-[var(--color-bad)]">{error}</p>}
+      {said && status.message && <p className="mt-2 text-[11.5px] text-[var(--color-ink-3)]">Hermes said: {status.message}</p>}
+    </div>
+  );
+}
+
+/** `said`: repeat what the gateway said (off where the status message is already on screen). */
+export function CredentialFix({ status, said = true }: { status: ConnStatus; said?: boolean }) {
   const [value, setValue] = useState("");
   const [kind, setKind] = useState<"token" | "password">("token");
   // A logged-out local agent (e.g. Claude Code) needs its own login, not a token.
   if (status.kind === "acp" && !(status.url ?? "").startsWith("ws")) {
     return <p className="text-[12.5px]">{status.message ?? "This agent needs you to log in to it first."}</p>;
   }
+  // Hermes' own backend (not its API server) behind its sign-in.
+  if (status.kind === "hermes" && status.mode === "local") return <HermesSignIn status={status} said={said} />;
   if (status.kind === "hermes") {
     return (
       <Field
@@ -162,7 +233,7 @@ export function CredentialFix({ status }: { status: ConnStatus }) {
           </Button>
         </div>
       </Field>
-      {status.message && <p className="mt-2 text-[11.5px] text-[var(--color-ink-3)]">Gateway said: {status.message}</p>}
+      {said && status.message && <p className="mt-2 text-[11.5px] text-[var(--color-ink-3)]">Gateway said: {status.message}</p>}
       <SetupCodeFix />
     </div>
   );

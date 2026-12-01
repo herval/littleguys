@@ -322,6 +322,8 @@ export interface HermesConfig {
   mode: "local" | "api";
   url?: string | null;
   profile?: string | null;
+  /** local: the username for a Hermes that asks you to sign in (the password is kept as its credential). */
+  username?: string | null;
 }
 
 /** Claude Code on this Mac (every session is a thread). */

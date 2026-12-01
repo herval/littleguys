@@ -107,6 +107,12 @@ pub fn claude_code_configure(hub: State<'_, Arc<Hub>>, id: String, claude: Claud
     hub.configure_claude(&id, claude)
 }
 
+/// Username and password for a Hermes behind its sign-in; reconnects with them.
+#[tauri::command]
+pub fn hermes_sign_in(hub: State<'_, Arc<Hub>>, id: String, username: String, password: String) -> Result<(), String> {
+    hub.hermes_sign_in(&id, &username, &password)
+}
+
 #[tauri::command]
 pub fn codex_configure(hub: State<'_, Arc<Hub>>, id: String, codex: CodexConfig) -> Result<(), String> {
     hub.configure_codex(&id, codex)

@@ -414,7 +414,9 @@ function GatewayStatus({ id, onDone, onBack }: { id: string; onDone: () => void;
           <ProxyFix status={status} />
         ) : status.phase === "auth-failed" ? (
           <>
-            <p className="mb-3 text-[12.5px]">This gateway needs its token (or password) the first time.</p>
+            {!(status.kind === "hermes" && status.mode === "local") && (
+              <p className="mb-3 text-[12.5px]">This gateway needs its token (or password) the first time.</p>
+            )}
             <CredentialFix status={status} />
           </>
         ) : failed ? (

@@ -115,6 +115,9 @@ const hermes = gateway("hermes-1", "Hermes", "http://127.0.0.1:9119", "connected
   ] as never,
 });
 hermes.status = { ...hermes.status, kind: "hermes", capabilities: { ...hermes.status.capabilities, manageGuys: false, attachments: false, models: false, browser: false } };
+// ?hermesgate: the Hermes on this Mac sits behind its sign-in (dashboard.basic_auth).
+const hermesGate = params.has("hermesgate");
+if (hermesGate) hermes.status = { ...hermes.status, phase: "auth-failed", message: "This Hermes asks you to sign in with its username and password." };
 
 const claude = gateway("acp-claude", "Claude Code", "npx -y @agentclientprotocol/claude-agent-acp", "connected", {
   defaultAgentId: "bot",
@@ -1280,7 +1283,7 @@ export const mockBackend: Backend = {
         ] as T;
       case "hermes_detect":
         await new Promise((r) => setTimeout(r, 600));
-        return [{ url: "http://127.0.0.1:9119", version: "0.21.5", mode: "local", authRequired: false }] as T;
+        return [{ url: "http://127.0.0.1:9119", version: "0.21.5", mode: "local", authRequired: hermesGate }] as T;
       case "claude_code_detect":
         await new Promise((r) => setTimeout(r, 400));
         return setup.claude.installed
@@ -1328,6 +1331,12 @@ export const mockBackend: Backend = {
         const g = roster.gateways.find((g) => g.id === args?.id);
         const approvals = Boolean((args?.codex as { approvals?: boolean })?.approvals);
         if (g) g.status = { ...g.status, capabilities: { ...g.status.capabilities, approvals } };
+        emit("lg:roster", { ...roster, gateways: [...roster.gateways] });
+        return undefined as T;
+      }
+      case "hermes_sign_in": {
+        const g = roster.gateways.find((g) => g.id === args?.id);
+        if (g) g.status = { ...g.status, phase: "connected", message: null };
         emit("lg:roster", { ...roster, gateways: [...roster.gateways] });
         return undefined as T;
       }

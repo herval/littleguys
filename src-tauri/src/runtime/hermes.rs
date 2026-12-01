@@ -8,7 +8,9 @@
 //!   token is scraped from `GET /` or read from the host rendezvous token file). The same
 //!   backend's REST API (`X-Hermes-Session-Token`) serves cross-profile session lists,
 //!   transcripts and cron jobs. Approvals are server→client JSON-RPC requests, which Hermes
-//!   only sends after `client.capabilities {server_requests:true}`.
+//!   only sends after `client.capabilities {server_requests:true}`. A backend bound beyond
+//!   loopback sits behind Hermes' sign-in: littleguys signs in with a username and password
+//!   (`/auth/password-login`) and uses the session's access token for both instead.
 //! - **api** — Hermes' OpenAI-compatible API server (`API_SERVER_KEY` bearer) for remote
 //!   hosts: `/api/sessions`, `/v1/runs` (+ SSE events and approvals) and `/api/jobs`. One
 //!   profile (`config.profile`, else the server's default) is the guy.
@@ -299,6 +301,8 @@ struct Inner {
     next_id: AtomicU64,
     last_rx: AtomicU64,
     auth_retries: AtomicU32,
+    /// Local mode behind Hermes' sign-in: the access token of littleguys' last sign-in.
+    signed_in: Mutex<Option<String>>,
     st: Mutex<State>,
     saved: Mutex<Saved>,
 }
@@ -307,8 +311,10 @@ struct Inner {
 struct Conn {
     /// `http(s)://host:port` (+ `/p/<profile>` in api mode).
     base: String,
-    /// Local session token, or the API server key.
+    /// Local session token, a sign-in's access token, or the API server key.
     token: Option<String>,
+    /// Local mode: `token` came from signing in, so REST sends it as a bearer.
+    signed_in: bool,
     /// Local mode: the WebSocket writer.
     writer: Option<mpsc::UnboundedSender<Message>>,
 }
@@ -495,6 +501,7 @@ impl HermesClient {
                 next_id: AtomicU64::new(1),
                 last_rx: AtomicU64::new(0),
                 auth_retries: AtomicU32::new(0),
+                signed_in: Mutex::new(None),
                 st: Mutex::new(State::default()),
                 saved: Mutex::new(saved),
             }),
@@ -533,9 +540,10 @@ impl HermesClient {
         set_status(&self.inner, |s| s.gateway_name = name);
     }
 
-    /// Api mode: the API server key (a `Token`).
+    /// Api mode: the API server key (a `Token`). Local mode: the sign-in password (a `Password`).
     pub fn set_credential_override(&self, credential: Option<Credential>) {
         *self.inner.credential.lock().unwrap() = credential;
+        *self.inner.signed_in.lock().unwrap() = None;
         self.inner.auth_retries.store(0, Ordering::SeqCst);
         self.reconnect_now();
     }
@@ -810,18 +818,20 @@ async fn connect_local(inner: &Arc<Inner>) -> Outcome {
     let version = health.get("version").and_then(Value::as_str).map(str::to_string);
     let auth_required = health.get("auth_required").and_then(Value::as_bool).unwrap_or(false);
 
-    let Some(token) = local_token(inner, &base).await else {
-        return if auth_required {
-            Outcome::Auth(format!(
-                "This Hermes backend requires signing in (it isn't bound to this {} only). Use Hermes' API server (API mode) for remote machines.",
-                crate::platform::COMPUTER
-            ))
-        } else {
-            Outcome::Fatal("Couldn't get a session token from Hermes.".into())
-        };
+    // Behind Hermes' sign-in (bound beyond loopback) its session token opens nothing: sign in.
+    let token = if auth_required {
+        match dashboard_token(inner, &base).await {
+            Ok(token) => token,
+            Err(outcome) => return outcome,
+        }
+    } else {
+        match local_token(inner, &base).await {
+            Some(token) => token,
+            None => return Outcome::Fatal("Couldn't get a session token from Hermes.".into()),
+        }
     };
 
-    let ws_url = format!("{}/api/ws?token={token}", base.replacen("http", "ws", 1));
+    let ws_url = format!("{}/api/ws?token={}", base.replacen("http", "ws", 1), enc(&token));
     let request = match ws_url.as_str().into_client_request() {
         Ok(r) => r,
         Err(e) => return Outcome::Fatal(format!("invalid Hermes URL {base}: {e}")),
@@ -831,7 +841,8 @@ async fn connect_local(inner: &Arc<Inner>) -> Outcome {
     let (ws, _) = match tokio::time::timeout(Duration::from_secs(10), connect).await {
         Ok(Ok(pair)) => pair,
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) if matches!(resp.status().as_u16(), 401 | 403) => {
-            // Stale token (the backend restarted) or a gated backend.
+            // Stale token (the backend restarted, or the sign-in expired) or a gated backend.
+            *inner.signed_in.lock().unwrap() = None;
             if inner.auth_retries.fetch_add(1, Ordering::SeqCst) < 2 {
                 return Outcome::Retry(Duration::from_millis(500));
             }
@@ -868,7 +879,10 @@ async fn connect_local(inner: &Arc<Inner>) -> Outcome {
     .await;
     match ready {
         Ok(Ok(_)) => {}
-        Ok(Err((4401 | 4403, _))) => return Outcome::Auth("Hermes refused littleguys' session token.".into()),
+        Ok(Err((4401 | 4403, _))) => {
+            *inner.signed_in.lock().unwrap() = None;
+            return Outcome::Auth("Hermes refused littleguys' session token.".into());
+        }
         Ok(Err((_, reason))) => return Outcome::Unreachable(format!("Hermes closed the connection: {reason}")),
         Err(_) => return Outcome::Unreachable("Hermes didn't say hello (no gateway.ready)".into()),
     }
@@ -883,7 +897,7 @@ async fn connect_local(inner: &Arc<Inner>) -> Outcome {
         }
         let _ = sink.close().await;
     });
-    *inner.conn.lock().unwrap() = Some(Conn { base: base.clone(), token: Some(token), writer: Some(tx.clone()) });
+    *inner.conn.lock().unwrap() = Some(Conn { base: base.clone(), token: Some(token), signed_in: auth_required, writer: Some(tx.clone()) });
     inner.last_rx.store(now_ms(), Ordering::SeqCst);
     let mut reader = {
         let inner = inner.clone();
@@ -974,6 +988,78 @@ fn scrape_token(html: &str) -> Option<String> {
     let rest = rest.trim_start().strip_prefix('=')?.trim_start().strip_prefix('"')?;
     let token: String = rest.chars().take_while(|c| *c != '"').collect();
     (!token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~".contains(c))).then_some(token)
+}
+
+/// An access token for a backend behind Hermes' sign-in (`hermes dashboard`/`serve` bound
+/// beyond loopback): the last one, else a fresh sign-in with the saved username and
+/// password through its username & password provider. It opens `/api/ws?token=` and is
+/// the bearer for REST.
+async fn dashboard_token(inner: &Inner, base: &str) -> Result<String, Outcome> {
+    if let Some(token) = inner.signed_in.lock().unwrap().clone() {
+        return Ok(token);
+    }
+    let username = inner.config.username.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    let password = match inner.credential.lock().unwrap().clone() {
+        Some(Credential::Password(p)) | Some(Credential::Token(p)) if !p.is_empty() => Some(p),
+        _ => None,
+    };
+    let (Some(username), Some(password)) = (username, password) else {
+        return Err(Outcome::Auth("This Hermes asks you to sign in with its username and password.".into()));
+    };
+    let providers = match inner.http.get(format!("{base}/api/auth/providers")).timeout(Duration::from_secs(5)).send().await {
+        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.unwrap_or(Value::Null),
+        Ok(resp) => return Err(Outcome::Unreachable(format!("Hermes' sign-in answered {}", resp.status()))),
+        Err(e) => return Err(Outcome::Unreachable(format!("can't reach Hermes' sign-in: {}", short_err(&e)))),
+    };
+    let listed = providers["providers"].as_array().cloned().unwrap_or_default();
+    let Some(provider) = listed
+        .iter()
+        .find(|p| p["supports_password"].as_bool() == Some(true))
+        .and_then(|p| p["name"].as_str())
+    else {
+        let names: Vec<&str> = listed.iter().filter_map(|p| p["display_name"].as_str().or(p["name"].as_str())).collect();
+        return Err(Outcome::Fatal(format!(
+            "This Hermes signs in only with {}, which littleguys can't do. Give its dashboard a username and password (dashboard.basic_auth in config.yaml), or add its API server instead.",
+            if names.is_empty() { "a browser".to_string() } else { names.join(" or ") }
+        )));
+    };
+    let body = json!({ "provider": provider, "username": username, "password": password });
+    let resp = match inner.http.post(format!("{base}/auth/password-login")).json(&body).timeout(Duration::from_secs(15)).send().await {
+        Ok(resp) => resp,
+        Err(e) => return Err(Outcome::Unreachable(format!("can't reach Hermes' sign-in: {}", short_err(&e)))),
+    };
+    match resp.status().as_u16() {
+        200..=299 => {}
+        401 => return Err(Outcome::Auth("Hermes didn't accept that username and password.".into())),
+        429 => return Err(Outcome::Unreachable("Too many sign-in attempts; Hermes asks to wait a minute.".into())),
+        code => {
+            let detail = resp.json::<Value>().await.ok().and_then(|v| v["detail"].as_str().map(str::to_string));
+            return Err(Outcome::Fatal(detail.unwrap_or_else(|| format!("Hermes' sign-in answered {code}"))));
+        }
+    }
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let Some(token) = session_cookie(cookies.iter().map(String::as_str)) else {
+        return Err(Outcome::Fatal("Hermes signed littleguys in but didn't hand over a session.".into()));
+    };
+    *inner.signed_in.lock().unwrap() = Some(token.clone());
+    Ok(token)
+}
+
+/// The access token in a sign-in's `Set-Cookie`s: `hermes_session_at`, `__Host-`/`__Secure-`
+/// prefixed over HTTPS and `_<gateway>`-suffixed on a gateway's Webapp. Python quotes values
+/// holding `=` (base64 padding).
+fn session_cookie<'a>(set_cookies: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    set_cookies.into_iter().find_map(|header| {
+        let (name, value) = header.split(';').next()?.split_once('=')?;
+        let name = name.trim().trim_start_matches("__Host-").trim_start_matches("__Secure-");
+        let value = value.trim().trim_matches('"');
+        ((name == "hermes_session_at" || name.starts_with("hermes_session_at_")) && !value.is_empty()).then(|| value.to_string())
+    })
 }
 
 async fn read_loop<S>(inner: Arc<Inner>, mut stream: S) -> String
@@ -1073,8 +1159,8 @@ async fn rest(inner: &Inner, method: reqwest::Method, path: &str, body: Option<V
     let mut req = inner.http.request(method, format!("{}{path}", conn.base)).timeout(timeout);
     if let Some(token) = &conn.token {
         req = match inner.config.mode {
-            HermesMode::Local => req.header("X-Hermes-Session-Token", token),
-            HermesMode::Api => req.bearer_auth(token),
+            HermesMode::Local if !conn.signed_in => req.header("X-Hermes-Session-Token", token),
+            _ => req.bearer_auth(token),
         };
     }
     if let Some(body) = body {
@@ -1107,7 +1193,10 @@ async fn rest(inner: &Inner, method: reqwest::Method, path: &str, body: Option<V
         _ => "HERMES_HTTP",
     };
     if matches!(status.as_u16(), 401 | 403) && inner.config.mode == HermesMode::Local {
-        // The backend restarted with a new token: reconnect picks up the fresh one.
+        // The backend restarted with a new token, or the sign-in expired: reconnect gets a fresh one.
+        if conn.signed_in {
+            *inner.signed_in.lock().unwrap() = None;
+        }
         inner.drop_conn.notify_one();
     }
     Err(RpcError::new(code, message))
@@ -1181,7 +1270,7 @@ async fn connect_api(inner: &Arc<Inner>) -> Outcome {
         Ok(resp) => return Outcome::Unreachable(format!("Hermes' API server answered {}", resp.status())),
         Err(e) => return Outcome::Unreachable(format!("can't reach Hermes at {root}: {}", short_err(&e))),
     };
-    *inner.conn.lock().unwrap() = Some(Conn { base: base.clone(), token: Some(key), writer: None });
+    *inner.conn.lock().unwrap() = Some(Conn { base: base.clone(), token: Some(key), signed_in: false, writer: None });
     let version = health.get("version").and_then(Value::as_str).map(str::to_string);
     set_status(inner, |s| {
         s.phase = Phase::Connected;
@@ -4072,6 +4161,117 @@ mod tests {
         assert_eq!(entries[3]["args"][0]["choices"], json!([{ "value": "low", "label": "low" }, { "value": "high", "label": "high" }]));
         assert_eq!(entries[4]["source"], "skill");
         assert_eq!(entries[4]["acceptsArgs"], true);
+    }
+
+    /// A dashboard behind Hermes' sign-in, as `dashboard_auth` answers: a password provider and
+    /// `/auth/password-login` setting the session cookies. Counts sign-ins.
+    async fn gated_dashboard(providers: Value) -> (String, Arc<AtomicU32>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let logins = Arc::new(AtomicU32::new(0));
+        let counter = logins.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if body.len() >= len || n == 0 {
+                            break (head.to_string(), body.to_string());
+                        }
+                    }
+                    if n == 0 {
+                        break (text, String::new());
+                    }
+                };
+                let (status, cookies, json) = if head.starts_with("GET /api/auth/providers ") {
+                    ("200 OK", vec![], providers.to_string())
+                } else if head.starts_with("POST /auth/password-login ") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let b: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    if b == json!({ "provider": "basic", "username": "operator", "password": "pw with spaces " }) {
+                        let cookies = vec![
+                            r#"hermes_session_at="YWNjZXNzLXRva2Vu=="; HttpOnly; Max-Age=43200; Path=/; SameSite=lax"#,
+                            "hermes_session_rt=cmVmcmVzaA; HttpOnly; Max-Age=2592000; Path=/; SameSite=lax",
+                            "hermes_session_provider=basic; HttpOnly; Max-Age=2592000; Path=/; SameSite=lax",
+                        ];
+                        ("200 OK", cookies, r#"{"ok":true,"next":"/"}"#.to_string())
+                    } else {
+                        ("401 Unauthorized", vec![], r#"{"detail":"Invalid credentials"}"#.to_string())
+                    }
+                } else {
+                    ("404 Not Found", vec![], r#"{"detail":"Not Found"}"#.to_string())
+                };
+                let mut resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n", json.len());
+                for c in cookies {
+                    resp.push_str(&format!("set-cookie: {c}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(&json);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (base, logins)
+    }
+
+    fn signing_in(base: &str, username: Option<&str>, password: Option<&str>) -> HermesClient {
+        let config = HermesConfig { mode: HermesMode::Local, url: Some(base.into()), username: username.map(str::to_string), ..Default::default() };
+        let hooks = Hooks { status: Box::new(|_| {}), event: Box::new(|_, _, _| {}), connected: Box::new(|| {}) };
+        let data_dir = std::env::temp_dir().join(format!("littleguys-hermes-test-{}", uuid::Uuid::new_v4().simple()));
+        HermesClient::new("hermes-test".into(), "Hermes".into(), config, password.map(|p| Credential::Password(p.into())), data_dir, hooks)
+    }
+
+    #[tokio::test]
+    async fn signs_in_to_a_gated_dashboard() {
+        let basic = json!({ "providers": [{ "name": "basic", "display_name": "Username & Password", "supports_password": true }] });
+        let (base, logins) = gated_dashboard(basic.clone()).await;
+
+        let client = signing_in(&base, Some(" operator "), Some("pw with spaces "));
+        assert_eq!(dashboard_token(&client.inner, &base).await.ok().as_deref(), Some("YWNjZXNzLXRva2Vu=="));
+        // The next connect reuses it; a refusal clears it and signs in again.
+        assert_eq!(dashboard_token(&client.inner, &base).await.ok().as_deref(), Some("YWNjZXNzLXRva2Vu=="));
+        assert_eq!(logins.load(Ordering::SeqCst), 1);
+        *client.inner.signed_in.lock().unwrap() = None;
+        assert!(dashboard_token(&client.inner, &base).await.is_ok());
+        assert_eq!(logins.load(Ordering::SeqCst), 2);
+
+        let wrong = signing_in(&base, Some("operator"), Some("nope"));
+        assert!(matches!(dashboard_token(&wrong.inner, &base).await, Err(Outcome::Auth(m)) if m.contains("didn't accept")));
+        // Nothing to sign in with: ask, without trying.
+        let before = logins.load(Ordering::SeqCst);
+        let blank = signing_in(&base, None, Some("pw"));
+        assert!(matches!(dashboard_token(&blank.inner, &base).await, Err(Outcome::Auth(m)) if m.contains("asks you to sign in")));
+        assert_eq!(logins.load(Ordering::SeqCst), before);
+
+        // Only a browser sign-in (Nous Portal): say so rather than ask for a password.
+        let (portal, _) = gated_dashboard(json!({ "providers": [{ "name": "nous", "display_name": "Nous Portal", "supports_password": false }] })).await;
+        let client = signing_in(&portal, Some("operator"), Some("pw with spaces "));
+        assert!(matches!(dashboard_token(&client.inner, &portal).await, Err(Outcome::Fatal(m)) if m.contains("Nous Portal")));
+    }
+
+    #[test]
+    fn reads_the_sign_in_cookie() {
+        // Plain HTTP, Python-quoted base64 padding, beside the refresh and provider cookies.
+        let plain = [
+            r#"hermes_session_at="dGVzdC1hY2Nlc3M=="; HttpOnly; Max-Age=43200; Path=/; SameSite=lax"#,
+            "hermes_session_rt=dGVzdC1yZWZyZXNo; HttpOnly; Max-Age=2592000; Path=/; SameSite=lax",
+            "hermes_session_provider=basic; HttpOnly; Path=/; SameSite=lax",
+        ];
+        assert_eq!(session_cookie(plain).as_deref(), Some("dGVzdC1hY2Nlc3M=="));
+        // HTTPS prefix, a gateway Webapp's suffix, and a refresh cookie listed first.
+        let https = ["__Host-hermes_session_rt=rt; Secure", "__Host-hermes_session_at_home=at.jwt-x_y; Secure; Path=/"];
+        assert_eq!(session_cookie(https).as_deref(), Some("at.jwt-x_y"));
+        // A cleared cookie and unrelated ones aren't a session.
+        assert_eq!(session_cookie([r#"hermes_session_at=""; Max-Age=0; Path=/"#, "hermes_session_pkce=x"]), None);
+        assert_eq!(session_cookie(["hermes_session_atx=nope"]), None);
     }
 
     #[test]

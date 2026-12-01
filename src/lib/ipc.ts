@@ -145,10 +145,13 @@ export const core = {
   bots: {
     addAcp: (acp: AcpConfig, name?: string, secret?: string) =>
       invoke<GatewayEntry>("bot_add", { kind: "acp", name: name ?? null, acp, hermes: null, claude: null, secretKind: secret ? "token" : null, secret: secret ?? null }),
-    addHermes: (hermes: HermesConfig, name?: string, apiKey?: string) =>
-      invoke<GatewayEntry>("bot_add", { kind: "hermes", name: name ?? null, acp: null, hermes, claude: null, secretKind: apiKey ? "token" : null, secret: apiKey ?? null }),
+    /** `secret`: the API server key (api mode), or the sign-in password beside `hermes.username` (local). */
+    addHermes: (hermes: HermesConfig, name?: string, secret?: { kind: "token" | "password"; value: string }) =>
+      invoke<GatewayEntry>("bot_add", { kind: "hermes", name: name ?? null, acp: null, hermes, claude: null, secretKind: secret?.kind ?? null, secret: secret?.value ?? null }),
     acpRegistry: () => invoke<RegistryAgent[]>("acp_registry"),
     hermesDetect: () => invoke<HermesProbe[]>("hermes_detect"),
+    /** Username and password for a Hermes that asks you to sign in; it reconnects with them. */
+    hermesSignIn: (id: string, username: string, password: string) => invoke<void>("hermes_sign_in", { id, username, password }),
     addClaudeCode: (claude: ClaudeCodeConfig) =>
       invoke<GatewayEntry>("bot_add", { kind: "claudecode", name: null, acp: null, hermes: null, claude, secretKind: null, secret: null }),
     claudeDetect: () => invoke<ClaudeCodeProbe>("claude_code_detect"),

@@ -68,7 +68,7 @@ export function Doctor() {
           )}
           {phase === "auth-failed" && (
             <Card>
-              <CredentialFix status={status!} />
+              <CredentialFix status={status!} said={Boolean(status!.credentialIssue)} />
             </Card>
           )}
           {needsProxyFix(status) && (

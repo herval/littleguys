@@ -106,6 +106,7 @@ pub fn run() {
             commands::gateway_setup_code,
             commands::acp_registry,
             commands::hermes_detect,
+            commands::hermes_sign_in,
             commands::get_roster,
             commands::refresh_roster,
             commands::set_focused_session,
