@@ -8,6 +8,7 @@
 //! - `HERMES_MODE`     `local` (default) or `api`
 //! - `HERMES_PROFILE`  only this profile (also the guy used for send/cron; default: the default profile)
 //! - `HERMES_KEY`      API server key (api mode)
+//! - `HERMES_USER`, `HERMES_PASSWORD`  dashboard sign-in (local mode behind Hermes' sign-in)
 //! - `PROBE_PROMPT`    prompt for `send` (default "reply with just: ok")
 //! - `PROBE_APPROVE`   prompt that triggers a dangerous command for `approve` (default "LG_APPROVE")
 //! - `PROBE_DECISION`  allow-once | allow-always | deny (default deny)
@@ -42,8 +43,12 @@ async fn main() -> anyhow::Result<()> {
     }
     println!("local_backend_url() = {:?}", hermes::local_backend_url());
     let profile = std::env::var("HERMES_PROFILE").ok().filter(|p| !p.is_empty());
-    let credential = std::env::var("HERMES_KEY").ok().map(Credential::Token);
-    let config = HermesConfig { mode, url, profile: profile.clone() };
+    let credential = match std::env::var("HERMES_PASSWORD").ok().filter(|p| !p.is_empty()) {
+        Some(password) => Some(Credential::Password(password)),
+        None => std::env::var("HERMES_KEY").ok().map(Credential::Token),
+    };
+    let username = std::env::var("HERMES_USER").ok().filter(|u| !u.is_empty());
+    let config = HermesConfig { mode, url, profile: profile.clone(), username };
     let data_dir = std::env::temp_dir().join("littleguys-hermes-probe");
     std::fs::create_dir_all(&data_dir)?;
 
