@@ -88,7 +88,7 @@ No. littleguys works with Hermes Agent, Claude Code, Codex and any ACP agent wit
 Yes: several OpenClaw gateways at once, found on your tailnet and LAN, Hermes API servers, and ACP agents served over WebSocket, such as `goose serve`. With more than one machine, each guy is labeled with where it lives.
 
 ### How is it different from the OpenClaw app, Hermes Desktop or the Codex app?
-Those are full apps built around one kind of agent each, and they do more: voice, terminals, git review, usage history and cost tracking. littleguys does less on purpose: it's one small chat app for all of your agents, with nothing to configure. The [comparison](https://www.littleguys.dev/compare) has the details, with a source for each.
+Those are full apps built around one kind of agent each, and they do more for that agent: voice, built-in terminals, usage history and cost tracking. littleguys does less on purpose: it's one small chat app for all of your agents, with nothing to configure. The [comparison](https://www.littleguys.dev/compare) has the details, with a source for each.
 
 ### Does it need an account, a cloud service or telemetry?
 No. littleguys talks straight to your agents, on this Mac or over your own network. The only other things it fetches are its own updates, from GitHub, and the ACP registry's list of agents when you add one. Phone notifications go through [littleguys-relay](https://github.com/herval/littleguys-relay), sealed so the relay can't read them.
